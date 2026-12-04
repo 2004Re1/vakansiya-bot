@@ -1,0 +1,62 @@
+name: Vakansiya bot
+
+on:
+  schedule:
+    # Every 5 minutes (at :02, :07, :12 ...). GitHub may start runs late when it is busy.
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:   # adds a "Run workflow" button on the Actions tab
+    inputs:
+      mode:
+        description: "bot = run the bot once, test = only test the scrapers"
+        type: choice
+        options: [bot, test]
+        default: bot
+
+permissions:
+  contents: write   # lets the workflow save bot_data.enc back into the repository
+
+concurrency:
+  group: vakansiya-bot   # never run two copies at the same time
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install libraries
+        run: pip install -r requirements.txt
+
+      - name: Test the scrapers
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'test'
+        run: python test_scrapers.py
+
+      - name: Run the bot once
+        if: github.event_name != 'workflow_dispatch' || inputs.mode != 'test'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: python bot.py
+
+      - name: Save the bot's memory
+        if: github.event_name != 'workflow_dispatch' || inputs.mode != 'test'
+        run: |
+          if [ ! -f bot_data.enc ]; then echo "No data file yet"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bot_data.enc
+          if git diff --cached --quiet; then echo "Nothing changed"; exit 0; fi
+          git commit -m "Update bot data"
+          for attempt in 1 2 3; do
+            git pull --rebase && git push && exit 0
+            sleep 5
+          done
+          exit 1

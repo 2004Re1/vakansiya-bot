@@ -1,12 +1,16 @@
 """
-Vacancy bot: one run.
+Vacancy bot.
 
-GitHub Actions starts this script every ~5 minutes. Each run:
+Two ways to run it:
+  python bot.py            one run (used by GitHub Actions every ~5 minutes)
+  python bot.py --forever  stays running and answers within seconds (used on the Azure VM)
+
+Each run (or each loop in --forever mode):
   1. loads the bot's memory (bot_data.enc),
   2. every few hours, checks the job sites,
-  3. answers the messages users sent since the last run,
+  3. answers the messages users sent,
   4. after a site check, sends new vacancies to users who have notifications on,
-  5. saves the memory (the workflow then commits it back to GitHub).
+  5. saves the memory.
 
 Everything the bot shows in Telegram is in Azerbaijani.
 """
@@ -20,7 +24,8 @@ from datetime import datetime, timedelta
 
 from telegram import Bot, BotCommand, LinkPreviewOptions
 from telegram.constants import ParseMode
-from telegram.error import Conflict, Forbidden, InvalidToken, RetryAfter, TelegramError
+from telegram.error import (Conflict, Forbidden, InvalidToken, NetworkError, RetryAfter,
+                            TelegramError)
 
 import config
 import scrapers
@@ -60,9 +65,11 @@ HELP_TEXT = (
     f"🆕 — hələ görmədiyiniz vakansiya\n"
     f"📅 ~ — saytda tarix yoxdur, bot elanı ilk dəfə həmin gün görüb\n"
     f"Yalnız son {config.MAX_AGE_DAYS} gündə dərc olunmuş elanlar göstərilir.\n"
-    f"Saytlar təxminən hər {config.SCRAPE_EVERY_HOURS} saatdan bir yoxlanılır.\n\n"
-    "⏱ Bot bir neçə dəqiqədən bir işə düşür, ona görə cavab 5–15 dəqiqə gecikə bilər."
+    f"Saytlar təxminən hər {config.SCRAPE_EVERY_HOURS} saatdan bir yoxlanılır."
 )
+# Only true for the GitHub Actions version; the --forever version answers at once.
+SLOW_NOTE = "\n\n⏱ Bot bir neçə dəqiqədən bir işə düşür, ona görə cavab 5–15 dəqiqə gecikə bilər."
+ALWAYS_ON = False   # set to True by --forever
 
 NO_COMPANY = "Şirkət göstərilməyib"
 
@@ -330,7 +337,7 @@ async def handle_update(bot, state, update):
     elif command == "/davam":
         await cmd_resume(bot, state, chat_id)
     elif command in ("/komek", "/help"):
-        await send(bot, state, chat_id, HELP_TEXT)
+        await send(bot, state, chat_id, HELP_TEXT + ("" if ALWAYS_ON else SLOW_NOTE))
     else:
         await send(bot, state, chat_id,
                    "Bu əmri tanımadım. Əmrlərin siyahısı üçün /komek yazın.")
@@ -350,7 +357,11 @@ def scrape_is_due(state):
 
 
 def scrape(state):
-    results = scrapers.run_all(config.ENABLED_SITES)
+    apply_scrape_results(state, scrapers.run_all(config.ENABLED_SITES))
+
+
+def apply_scrape_results(state, results):
+    """Store the results of a site check in the bot's memory."""
     moment = now_baku().isoformat(timespec="seconds")
     today = now_baku().date().isoformat()
     for site, result in results.items():
@@ -474,16 +485,79 @@ async def run(token):
             await bot.get_updates(offset=state["offset"], timeout=0, limit=1)
 
 
+async def run_forever(token):
+    """Always-on mode for a server (the Azure VM). Uses Telegram "long polling":
+    we ask Telegram for new messages and it answers the moment one arrives
+    (or after 25 seconds of silence), so replies take a second or two.
+    Site checks run in the background, so the bot keeps answering meanwhile."""
+    global ALWAYS_ON
+    ALWAYS_ON = True
+    state = storage.load(config.DATA_FILE, token)
+    saved = storage.snapshot(state)
+    scrape_task = None
+    webhook_deleted = False
+    async with Bot(token) as bot:
+        await register_commands(bot, state)
+        log.info("Bot is running. Press Ctrl+C to stop.")
+        while True:
+            try:
+                if scrape_task is None and scrape_is_due(state):
+                    log.info("Checking the job sites in the background")
+                    scrape_task = asyncio.create_task(
+                        asyncio.to_thread(scrapers.run_all, list(config.ENABLED_SITES)))
+
+                updates = await bot.get_updates(offset=state["offset"] or None, timeout=25,
+                                                allowed_updates=["message"])
+                for update in updates:
+                    state["offset"] = update.update_id + 1
+                    try:
+                        await handle_update(bot, state, update)
+                    except Exception:
+                        log.exception("Error while answering a message")
+
+                if scrape_task is not None and scrape_task.done():
+                    try:
+                        apply_scrape_results(state, scrape_task.result())
+                        await send_notifications(bot, state)
+                        prune(state)
+                    except Exception:
+                        log.exception("Error after the site check")
+                    scrape_task = None
+
+            except Conflict:
+                if not webhook_deleted:
+                    log.warning("A webhook was set; deleting it so the bot can read messages")
+                    await bot.delete_webhook()
+                    webhook_deleted = True
+                else:
+                    log.error("Another copy of the bot is reading messages. Disable the GitHub "
+                              "Actions workflow so only this server runs the bot.")
+                    await asyncio.sleep(30)
+            except NetworkError as error:   # includes timeouts; the internet hiccupped
+                log.warning("Network problem talking to Telegram (%s); retrying in 5 s", error)
+                await asyncio.sleep(5)
+
+            current = storage.snapshot(state)
+            if current != saved:
+                storage.save(config.DATA_FILE, token, state)
+                saved = current
+
+
 def main():
     token = config.TELEGRAM_BOT_TOKEN.strip()
     if not token:
-        log.error("TELEGRAM_BOT_TOKEN is not set. Add it as a repository secret.")
+        log.error("TELEGRAM_BOT_TOKEN is not set.")
         return 1
     try:
-        asyncio.run(run(token))
+        if "--forever" in sys.argv:
+            asyncio.run(run_forever(token))
+        else:
+            asyncio.run(run(token))
     except InvalidToken:
-        log.error("Telegram rejected the token. Check the TELEGRAM_BOT_TOKEN secret.")
+        log.error("Telegram rejected the token. Check TELEGRAM_BOT_TOKEN.")
         return 1
+    except KeyboardInterrupt:
+        log.info("Stopped")
     return 0
 
 

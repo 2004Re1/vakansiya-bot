@@ -22,6 +22,8 @@ How each site was checked (in a real browser, December 2026):
   boss.az       HTML with stable data-cy test attributes
   cyberjob.az   plain HTML
   hellojob.az   plain HTML
+  glorri.az     JSON API that the page uses to load its list
+  careers.bir.az  Kapital Bank's HR API that the page uses, filtered to IT
 Anything I could not confirm is marked with "# VERIFY".
 """
 
@@ -593,6 +595,89 @@ def scrape_hellojob():
 
 
 # ---------------------------------------------------------------------------
+# 8. glorri.az
+# ---------------------------------------------------------------------------
+# The page loads its list from /api/jobs/public (allowed by glorri's robots.txt).
+# "science-technology-engineering" is the same filter as the link you gave
+# (IT, programming, data analysis, science/engineering).
+
+GLORRI_API = "https://jobs.glorri.az/api/jobs/public"
+GLORRI_FUNCTION = "science-technology-engineering"
+GLORRI_PAGE_SIZE = 18
+
+
+def scrape_glorri():
+    site = "glorri.az"
+    client = Client(referer="https://jobs.glorri.az/?jobFunctions=" + GLORRI_FUNCTION)
+    vacancies = []
+    for page_number in range(config.MAX_PAGES):
+        params = [("jobFunctions[]", GLORRI_FUNCTION),
+                  ("offset", page_number * GLORRI_PAGE_SIZE), ("limit", GLORRI_PAGE_SIZE)]
+        data = client.get_json(GLORRI_API, params=params, headers={"Accept": "application/json"})
+        items = data.get("entities") or []
+        page = []
+        for job in items:
+            if job.get("isProAd"):
+                continue   # paid "Pro" ads appear in every category, even non-IT ones
+            company = job.get("company") or {}
+            slug, company_slug = job.get("slug"), company.get("slug")
+            page.append(make_vacancy(
+                site,
+                job.get("title"),
+                company.get("name"),
+                parse_date(job.get("postedDate")),
+                None,   # the list shows no salary
+                f"https://jobs.glorri.az/vacancies/{company_slug}/{slug}"
+                if slug and company_slug else None,
+            ))
+        vacancies += page
+        if len(items) < GLORRI_PAGE_SIZE or reached_old_vacancies(page):
+            break
+    return vacancies
+
+
+# ---------------------------------------------------------------------------
+# 9. careers.bir.az   (Kapital Bank group: Bir, Birbank, m10, Birmarket ...)
+# ---------------------------------------------------------------------------
+# The page loads its list from Kapital Bank's HR API. These "FieldIds" are the
+# site's own IT directions: 19 Kibertəhlükəsizlik, 37 İT proqramlaşdırma,
+# 38 İnformasiya texnologiyaları, 40 Datanın idarə edilməsi.
+# The list shows no posting date (only a deadline), so the bot uses the day it
+# first saw each vacancy (shown with "~").
+
+BIR_API = "https://apihr.kapitalbank.az/api/Vacancy/vacancies"
+BIR_IT_FIELDS = ["19", "37", "38", "40"]
+BIR_PAGE_SIZE = 16
+
+
+def scrape_bir():
+    site = "careers.bir.az"
+    client = Client(referer="https://careers.bir.az/vacancies")
+    today = today_baku().isoformat()
+    vacancies = []
+    for page_number in range(config.MAX_PAGES):
+        params = [("Skip", page_number * BIR_PAGE_SIZE), ("Take", BIR_PAGE_SIZE),
+                  ("SortField", "id"), ("OrderBy", "true")]
+        params += [("FieldIds", field) for field in BIR_IT_FIELDS]
+        data = client.get_json(BIR_API, params=params,
+                               headers={"Accept": "application/json",
+                                        "Origin": "https://careers.bir.az"})
+        # VERIFY: each vacancy's fields (id, header, endDate, companyDto.displayName)
+        # were checked in the browser, but not the name of the list holding them,
+        # so we search the response for it.
+        items = find_dict_list(data, ("id", "header")) or []
+        for item in items:
+            if (item.get("endDate") or "9999")[:10] < today:
+                continue   # application deadline has passed
+            company = (item.get("companyDto") or {}).get("displayName") or "Kapital Bank"
+            vacancies.append(make_vacancy(site, item.get("header"), company, None, None,
+                                          f"https://careers.bir.az/vacancies/{item.get('id')}"))
+        if len(items) < BIR_PAGE_SIZE:
+            break
+    return vacancies
+
+
+# ---------------------------------------------------------------------------
 # Registry: site name -> scraper function
 # ---------------------------------------------------------------------------
 
@@ -604,6 +689,8 @@ SCRAPERS = {
     "boss.az": scrape_boss,
     "cyberjob.az": scrape_cyberjob,
     "hellojob.az": scrape_hellojob,
+    "glorri.az": scrape_glorri,
+    "careers.bir.az": scrape_bir,
 }
 
 

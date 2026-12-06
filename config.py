@@ -14,12 +14,14 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 # The name must match a key in SCRAPERS at the bottom of scrapers.py.
 ENABLED_SITES = [
     "jobsearch.az",
-    "smartjob.az",
+    # "smartjob.az",   # off: it blocks requests from the Azure server (403)
     "busy.az",
     "work.az",
     "boss.az",
     "cyberjob.az",
     "hellojob.az",
+    "glorri.az",
+    "careers.bir.az",
 ]
 
 # Only vacancies posted in the last N days are shown.
